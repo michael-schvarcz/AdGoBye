@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -22,6 +23,11 @@ public static class Live
 
     internal class ContentWatcher(ILogger<ContentWatcher> logger, Indexer indexer, Patcher patcher) : BackgroundService
     {
+        private const string DataFileName = "__data";
+        private const string InfoFileName = "__info";
+        private static readonly ConcurrentDictionary<string, byte> PendingContentPaths = new();
+        private static readonly ConcurrentDictionary<string, byte> ProcessedContentPaths = new();
+
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             await Task.Run(() =>
@@ -42,12 +48,17 @@ public static class Live
                 //
                 // Nothing consumes this token, this suggestion is not useful.
                 // ReSharper disable MethodSupportsCancellation
-                watcher.Created += (_, e) => Task.Run(() => ParseFile(e.FullPath.Replace("__info", "__data")));
-                watcher.Deleted += (_, e) => Task.Run(
+                watcher.Created += (_, e) => QueueParse(e.FullPath);
+                watcher.Changed += (_, e) => QueueParse(e.FullPath);
+                watcher.Renamed += (_, e) => QueueParse(e.FullPath);
+                watcher.Deleted += (_sender, e) => Task.Run(
                     () =>
                     {
+                        var dataPath = GetDataPath(e.FullPath);
+                        if (dataPath is null) return;
                         logger.LogTrace("File removal: {directory}", e.FullPath);
-                        indexer.RemoveFromIndex(e.FullPath.Replace("__info", "__data"));
+                        ProcessedContentPaths.TryRemove(dataPath, out _);
+                        indexer.RemoveFromIndex(dataPath);
                     });
                 // ReSharper restore MethodSupportsCancellation
 
@@ -67,7 +78,7 @@ public static class Live
                     }
                 };
 
-                watcher.Filter = "__info";
+                watcher.Filter = "*";
                 watcher.IncludeSubdirectories = true;
                 watcher.EnableRaisingEvents = true;
                 while (!stoppingToken.IsCancellationRequested)
@@ -77,23 +88,53 @@ public static class Live
             });
         }
 
-        private async void ParseFile(string path)
+        internal static string? GetDataPath(string path)
         {
-            var done = false;
-            while (!done)
+            return Path.GetFileName(path) switch
             {
-                try
+                DataFileName => path,
+                InfoFileName => Path.Combine(Path.GetDirectoryName(path)!, DataFileName),
+                _ => null
+            };
+        }
+
+        private void QueueParse(string eventPath)
+        {
+            var dataPath = GetDataPath(eventPath);
+            if (dataPath is null) return;
+            if (ProcessedContentPaths.ContainsKey(dataPath)) return;
+            _ = Task.Run(() => ParseFile(dataPath));
+        }
+
+        private async Task ParseFile(string path)
+        {
+            if (!PendingContentPaths.TryAdd(path, 0)) return;
+            var done = false;
+            try
+            {
+                while (!done)
                 {
-                    indexer.AddToIndex(path);
-                    Ewh.WaitOne();
-                    var newContent = indexer.GetFromIndex(path);
-                    if (newContent is not null) patcher.PatchContent(newContent);
-                    done = true;
+                    try
+                    {
+                        indexer.AddToIndex(path);
+                        Ewh.WaitOne();
+                        var newContent = indexer.GetFromIndex(path);
+                        if (newContent is not null)
+                        {
+                            patcher.PatchContent(newContent);
+                            ProcessedContentPaths.TryAdd(path, 0);
+                        }
+                        done = true;
+                    }
+                    catch (EndOfStreamException)
+                    {
+                        await Task.Delay(500);
+                    }
                 }
-                catch (EndOfStreamException)
-                {
-                    await Task.Delay(500);
-                }
+            }
+            finally
+            {
+                PendingContentPaths.TryRemove(path, out _);
             }
         }
     }
